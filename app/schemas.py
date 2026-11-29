@@ -36,6 +36,25 @@ class SessionState(BaseModel):
     acked_seq: int = Field(description="cumulative client confirmation position")
     unacked: int
     done: bool
+    model_steps: int = Field(
+        description="real model advances charged to this session (incl. recompute)"
+    )
+    recompute_steps: int = Field(
+        description="model advances spent rebuilding evicted cached tokens"
+    )
+    produced_steps: int = Field(
+        description="tokens this session itself produced at the cache frontier"
+    )
+    cache_hits: int = Field(
+        description="tokens served directly from the shared cache (zero model work)"
+    )
+    cache_head_seq: int = Field(
+        description="highest sequence produced into the prompt's shared cache"
+    )
+    cache_base_seq: int = Field(
+        description="sequence of the last position evicted from the shared cache"
+    )
+    cache_capacity: int = Field(description="configured token capacity of the cache")
 
 
 class TokensResponse(BaseModel):
@@ -45,6 +64,10 @@ class TokensResponse(BaseModel):
     start_seq: int = Field(description="first unacknowledged sequence number")
     end_seq: int = Field(description="highest sequence number in this response")
     tokens: list[TokenOut]
+    model_steps: int
+    recompute_steps: int
+    produced_steps: int
+    cache_hits: int
 
 
 class AckRequest(BaseModel):
@@ -59,3 +82,34 @@ class AckResponse(BaseModel):
     status: Literal["running", "paused", "completed"]
     unacked: int
     done: bool
+
+
+class PromptCacheStats(BaseModel):
+    prompt: str
+    active_sessions: int
+    head_seq: int
+    base_seq: int
+    cached_tokens: int
+    capacity: int
+    produced_steps: int = Field(description="frontier model advances (one per distinct token)")
+    recompute_steps: int = Field(description="model advances spent on eviction rebuilds")
+    recompute_tokens: int = Field(description="number of evicted tokens that were rebuilt")
+    cache_hits: int
+    model_steps: int = Field(description="produced_steps + recompute_steps")
+
+
+class CacheTotals(BaseModel):
+    active_caches: int
+    active_sessions: int
+    produced_steps: int
+    recompute_steps: int
+    recompute_tokens: int
+    cache_hits: int
+    model_steps: int = Field(
+        description="actual total model advances, including all recomputation"
+    )
+
+
+class CacheStatsResponse(BaseModel):
+    caches: list[PromptCacheStats]
+    total: CacheTotals

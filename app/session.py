@@ -7,12 +7,19 @@ State machine per session:
 
 Sequence numbers are 1-based.  For each session we track:
 
-    generated_seq  highest token produced by the model (== len(buffer))
+    generated_seq  highest token produced for this session (== len(buffer))
     returned_seq   highest token ever included in a read response
     acked_seq      cumulative position confirmed by the client
 
 Invariants:  acked_seq <= returned_seq <= generated_seq <= max_tokens
              generated_seq - acked_seq <= window   (enforced by pausing)
+
+Sessions do not own a model stream.  They ask the per-prompt
+:class:`~app.cache.PromptCache` for the token at their next sequence
+position, so identical prompts share model work.  Each session keeps its
+own full buffer (including tokens evicted from the shared cache) and its
+own counters: ``model_steps`` (real advances charged to it, including
+recomputes), ``recompute_steps`` and ``cache_hits``.
 """
 
 from __future__ import annotations
@@ -21,7 +28,7 @@ import asyncio
 import time
 from typing import Any
 
-from .model import TinyMarkov
+from .cache import CachePool
 
 
 class AckOutOfRange(Exception):
@@ -42,8 +49,7 @@ class Session:
         prompt: str,
         max_tokens: int,
         window: int,
-        token_delay: float,
-        model: TinyMarkov,
+        pool: CachePool,
     ) -> None:
         self.request_id = request_id
         self.prompt = prompt
@@ -54,8 +60,14 @@ class Session:
         self._acked = 0
         self._returned = 0
         self._done = False
-        self._token_delay = token_delay
-        self._stream = model.stream(prompt)
+        self._pool = pool
+        self._cache = pool.acquire(prompt, self)
+        self._released = False
+        # Work actually charged to this session.
+        self.model_steps = 0
+        self.recompute_steps = 0
+        self.produced_steps = 0
+        self.cache_hits = 0
         self._cond = asyncio.Condition()
         self._task = asyncio.create_task(self._generate(), name=f"gen:{request_id}")
 
@@ -82,6 +94,18 @@ class Session:
         return self._done
 
     @property
+    def cache_head_seq(self) -> int:
+        return self._cache.head_seq
+
+    @property
+    def cache_base_seq(self) -> int:
+        return self._cache.base_seq
+
+    @property
+    def cache_capacity(self) -> int:
+        return self._cache.capacity
+
+    @property
     def status(self) -> str:
         if self._done:
             return "completed"
@@ -101,7 +125,19 @@ class Session:
             "acked_seq": self.acked_seq,
             "unacked": self.unacked,
             "done": self.done,
+            "model_steps": self.model_steps,
+            "recompute_steps": self.recompute_steps,
+            "produced_steps": self.produced_steps,
+            "cache_hits": self.cache_hits,
+            "cache_head_seq": self.cache_head_seq,
+            "cache_base_seq": self.cache_base_seq,
+            "cache_capacity": self.cache_capacity,
         }
+
+    def _release_cache(self, pool: CachePool) -> None:
+        if not self._released:
+            self._released = True
+            pool.release(self.prompt, self)
 
     # ---- generation loop ------------------------------------------------
 
@@ -112,15 +148,24 @@ class Session:
                     # Pause this request while its window is full; other
                     # sessions have their own tasks and keep progressing.
                     await self._cond.wait_for(lambda: self.unacked < self.window)
-                    self._tokens.append(self._stream.next_token())
+                    pos = self.generated_seq + 1
+                token, source, charged = await self._cache.get_token(pos)
+                async with self._cond:
+                    self._tokens.append(token)
+                    self.model_steps += charged
+                    if source == "recompute":
+                        self.recompute_steps += charged
+                    elif source == "produced":
+                        self.produced_steps += 1
+                    else:
+                        self.cache_hits += 1
                     self._cond.notify_all()
-                if self._token_delay:
-                    await asyncio.sleep(self._token_delay)
-                else:
-                    await asyncio.sleep(0)  # stay a fair asyncio citizen
             async with self._cond:
                 self._done = True
                 self._cond.notify_all()
+            # Note: a *completed* session stays attached to the shared cache.
+            # The cache is retained while any session for the prompt exists and
+            # is only released when every session is deleted (or at shutdown).
         except asyncio.CancelledError:
             raise
 
@@ -158,6 +203,10 @@ class Session:
                 "start_seq": start,
                 "end_seq": end,
                 "tokens": tokens,
+                "model_steps": self.model_steps,
+                "recompute_steps": self.recompute_steps,
+                "produced_steps": self.produced_steps,
+                "cache_hits": self.cache_hits,
             }
 
     async def ack(self, upto_seq: int) -> dict[str, Any]:
@@ -180,18 +229,23 @@ class Session:
                 "done": self._done,
             }
 
-    async def close(self) -> None:
+    async def close(self, pool: CachePool) -> None:
         self._task.cancel()
         try:
             await self._task
         except asyncio.CancelledError:
             pass
+        self._release_cache(pool)
 
 
 class SessionManager:
-    def __init__(self, model: TinyMarkov, token_delay: float, default_window: int, max_sessions: int) -> None:
-        self._model = model
-        self._token_delay = token_delay
+    def __init__(
+        self,
+        pool: CachePool,
+        default_window: int,
+        max_sessions: int,
+    ) -> None:
+        self._pool = pool
         self._default_window = default_window
         self._max_sessions = max_sessions
         self._sessions: dict[str, Session] = {}
@@ -215,8 +269,7 @@ class SessionManager:
             prompt=prompt,
             max_tokens=max_tokens,
             window=window or self._default_window,
-            token_delay=self._token_delay,
-            model=self._model,
+            pool=self._pool,
         )
         self._sessions[request_id] = session
         return session, True
@@ -229,11 +282,11 @@ class SessionManager:
         session = self._sessions.pop(request_id, None)
         if session is None:
             return False
-        await session.close()
+        await session.close(self._pool)
         return True
 
     async def shutdown(self) -> None:
         sessions = list(self._sessions.values())
         self._sessions.clear()
         for session in sessions:
-            await session.close()
+            await session.close(self._pool)

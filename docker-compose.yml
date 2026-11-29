@@ -12,4 +12,7 @@ services:
       MAX_WINDOW: "1024"
       MAX_TOKENS_CAP: "4096"
       MAX_SESSIONS: "128"
+      # Max tokens retained per prompt in the shared cache. Older tokens are
+      # evicted past this point and deterministically recomputed on demand.
+      PROMPT_CACHE_CAP: "16"
     restart: unless-stopped

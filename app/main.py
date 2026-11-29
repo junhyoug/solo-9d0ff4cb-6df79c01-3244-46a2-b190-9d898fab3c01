@@ -1,4 +1,4 @@
-"""Resumable single-process inference service.
+"""Resumable single-process inference service with shared prompt caching.
 
 Protocol overview (see README.md for the full walkthrough):
 
@@ -11,6 +11,13 @@ first unacknowledged token.  Acks beyond the returned range are rejected;
 duplicate acks are harmless no-ops.  Each request pauses when its window of
 unacknowledged tokens is full and resumes once acks free space, without
 affecting other requests.
+
+Sessions created with the same prompt share one per-prompt token cache:
+cached tokens are served with no model work, and concurrent sessions that
+need the same new token advance the model only once between them.  The cache
+is bounded (PROMPT_CACHE_CAP); evicted positions are deterministically
+recomputed for lagging sessions.  GET /v1/cache-stats exposes the actual
+number of model advances, recomputation included.
 """
 
 from __future__ import annotations
@@ -18,12 +25,14 @@ from __future__ import annotations
 import uuid
 from contextlib import asynccontextmanager
 
-from fastapi import FastAPI, HTTPException, Query, Request, Response, status
+from fastapi import FastAPI, HTTPException, Query, Response, status
 
+from .cache import CachePool
 from .model import TinyMarkov
 from .schemas import (
     AckRequest,
     AckResponse,
+    CacheStatsResponse,
     CreateGenerationRequest,
     SessionState,
     TokensResponse,
@@ -34,9 +43,14 @@ from .settings import Settings
 
 def create_app(settings: Settings | None = None) -> FastAPI:
     settings = settings or Settings.from_env()
-    manager = SessionManager(
-        model=TinyMarkov(),
+    model = TinyMarkov()
+    pool = CachePool(
+        model=model,
+        capacity=settings.prompt_cache_cap,
         token_delay=settings.token_delay_ms / 1000.0,
+    )
+    manager = SessionManager(
+        pool=pool,
         default_window=settings.default_window,
         max_sessions=settings.max_sessions,
     )
@@ -47,17 +61,22 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         await manager.shutdown()
 
     app = FastAPI(
-        title="Resumable Token Inference",
-        version="1.0.0",
+        title="Resumable Token Inference with Shared Prompt Cache",
+        version="2.0.0",
         description=(
             "Single-process inference service with a built-in tiny model. "
             "Tokens are delivered in order from the first unacknowledged "
             "position; clients confirm cumulatively and may reconnect at any "
-            "time without losing or duplicating progress."
+            "time without losing or duplicating progress. Sessions sharing a "
+            "prompt reuse one bounded token cache: hits cost no model work, "
+            "concurrent callers extend the frontier once, and evicted tokens "
+            "are deterministically recomputed. /v1/cache-stats reports the "
+            "actual model step count (recomputation included)."
         ),
         lifespan=lifespan,
     )
     app.state.manager = manager
+    app.state.pool = pool
     app.state.settings = settings
 
     def get_session(request_id: str):
@@ -176,6 +195,14 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 status_code=status.HTTP_404_NOT_FOUND,
                 detail=f"unknown request_id: {request_id}",
             )
+
+    @app.get(
+        "/v1/cache-stats",
+        response_model=CacheStatsResponse,
+        summary="Shared-cache and actual model-step statistics",
+    )
+    async def cache_stats():
+        return pool.stats()
 
     return app
 
